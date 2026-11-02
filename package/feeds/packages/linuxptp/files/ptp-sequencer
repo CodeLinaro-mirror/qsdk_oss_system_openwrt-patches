@@ -16,7 +16,8 @@
 #      ts2phc stdout is piped through logger so output appears in logread
 #   4. Poll logread until ts2phc offset < 1000 ns on every destination PHC
 #   5. Query UTC-TAI offset from ptp4l via pmc
-#   6. Start phc2sys (if --phc2sys-src is given)
+#   6. Program the kernel TAI-UTC offset (ptp-settai) and start phc2sys
+#      (if --phc2sys-src is given)
 #      phc2sys stdout is piped through logger so output appears in logread
 #   7. Monitor loop:
 #      - If ptp4l loses sync (link down/up), kill ts2phc+phc2sys and redo
@@ -37,6 +38,7 @@
 
 TS2PHC_BIN=/usr/sbin/ts2phc
 PHC2SYS_BIN=/usr/sbin/phc2sys
+PTP_SETTAI_BIN=/usr/sbin/ptp-settai
 
 # Defaults (overridden by command-line args)
 TS2PHC_SRC=""
@@ -481,6 +483,27 @@ start_ts2phc_wifi() {
 }
 
 # ---------------------------------------------------------------------------
+# Program the kernel TAI-UTC offset
+#
+# phc2sys with a fixed -O never sets the kernel TAI-UTC offset, so it stays 0
+# and kernel users (e.g. the nss-dp PPS_IN callback converting PHC TAI time to
+# UTC) see TAI as UTC. Set it to match the phc2sys -O value: -O -37 (PHC on
+# TAI) -> 37, -O 0 (PHC already on UTC, repeater mode) -> 0.
+# ---------------------------------------------------------------------------
+set_kernel_tai_offset() {
+	local tai=$((0 - $1))
+
+	[ -x "$PTP_SETTAI_BIN" ] || return 0
+	if "$PTP_SETTAI_BIN" "$tai" >/dev/null 2>&1; then
+		logger -t ptp -p info \
+			"ptp-sequencer: kernel TAI-UTC offset set to ${tai}s"
+	else
+		logger -t ptp -p warn \
+			"ptp-sequencer: failed to set kernel TAI-UTC offset to ${tai}s"
+	fi
+}
+
+# ---------------------------------------------------------------------------
 # Start phc2sys
 #
 # stdout is piped through 'logger -t phc2sys' so output appears in logread.
@@ -495,6 +518,7 @@ start_phc2sys() {
 		return 1
 	fi
 	utc_tai_offset=$(get_utc_tai_offset)
+	set_kernel_tai_offset "$utc_tai_offset"
 	logger -t ptp -p info \
 		"ptp-sequencer: starting phc2sys $PHC2SYS_SRC -> CLOCK_REALTIME (UTC-TAI=${utc_tai_offset}s)"
 	if [ "$DAEMON_LOG" = "1" ]; then
