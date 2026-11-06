@@ -7,8 +7,8 @@ Signed-off-by: Tushar Ganatra <quic_tganatra@quicinc.com>
 ---
  include/uapi/linux/pkt_sched.h | 132 +++++
  tc/Makefile                    |   1 +
- tc/q_ppe.c                     | 958 +++++++++++++++++++++++++++++++++
- 3 files changed, 1091 insertions(+)
+ tc/q_ppe.c                     | 959 +++++++++++++++++++++++++++++++++
+ 3 files changed, 1092 insertions(+)
  create mode 100644 tc/q_ppe.c
 
 diff --git a/include/uapi/linux/pkt_sched.h b/include/uapi/linux/pkt_sched.h
@@ -182,14 +182,15 @@ index 98d2ee5..8cdd35e 100644
  ifeq ($(TC_CONFIG_ATM),y)
 diff --git a/tc/q_ppe.c b/tc/q_ppe.c
 new file mode 100644
-index 0000000..b9da235
+index 0000000..b93d42f
 --- /dev/null
 +++ b/tc/q_ppe.c
-@@ -0,0 +1,958 @@
+@@ -0,0 +1,959 @@
 +/*
 + **************************************************************************
 + * Copyright (c) 2015, 2018, 2020, The Linux Foundation. All rights reserved.
-+ * Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved.
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ * SPDX-License-Identifier: ISC
 + *
 + * Permission to use, copy, modify, and/or distribute this software for any
 + * purpose with or without fee is hereby granted, provided that the above
@@ -344,16 +345,20 @@ index 0000000..b9da235
 +
 +	qopt = RTA_DATA(tb[TCA_PPERED_PARMS]);
 +
-+	if (strcmp(qu->id, "ppered") == 0){
++	if (strcmp(qu->id, "ppered") == 0) {
 +		double prob = (double)qopt->rap.probability;
-+		fprintf(f, "limit %d, min: %d max: %d, probability %.2f\n",
-+					qopt->limit, qopt->rap.min,qopt->rap.max,prob/255);
++
++		print_uint(PRINT_ANY, "limit", "limit %u, ", qopt->limit);
++		print_uint(PRINT_ANY, "min", "min: %u ", qopt->rap.min);
++		print_uint(PRINT_ANY, "max", "max: %u, ", qopt->rap.max);
++		print_float(PRINT_ANY, "probability", "probability %.2f\n",
++			    prob / 255);
 +	}
 +
 +	if (qopt->ecn)
-+		fprintf(f, "ECN enabled ");
-+        if (qopt->set_default)
-+                fprintf(f, "set_default ");
++		print_bool(PRINT_ANY, "ecn", "ECN enabled ", true);
++	if (qopt->set_default)
++		print_bool(PRINT_ANY, "set_default", "set_default ", true);
 +
 +	return 0;
 +}
@@ -411,7 +416,6 @@ index 0000000..b9da235
 +{
 +	struct rtattr *tb[TCA_PPEFIFO_MAX + 1];
 +	struct tc_ppefifo_qopt *qopt;
-+	SPRINT_BUF(b1);
 +
 +	if (opt == NULL)
 +		return 0;
@@ -427,12 +431,12 @@ index 0000000..b9da235
 +	qopt = RTA_DATA(tb[TCA_PPEFIFO_PARMS]);
 +
 +	if (strcmp(qu->id, "ppebfifo") == 0)
-+		fprintf(f, "limit %s ", sprint_size(qopt->limit, b1));
++		print_size(PRINT_ANY, "limit", "limit %s ", qopt->limit);
 +	else
-+		fprintf(f, "limit %up ", qopt->limit);
++		print_uint(PRINT_ANY, "limit", "limit %up ", qopt->limit);
 +
 +	if (qopt->set_default)
-+		fprintf(f, "set_default ");
++		print_bool(PRINT_ANY, "set_default", "set_default ", true);
 +
 +	return 0;
 +}
@@ -534,7 +538,6 @@ index 0000000..b9da235
 +{
 +	struct rtattr *tb[TCA_PPETBL_MAX + 1];
 +	struct tc_ppetbl_qopt *qopt;
-+	SPRINT_BUF(b1);
 +
 +	if (opt == NULL)
 +		return 0;
@@ -549,9 +552,9 @@ index 0000000..b9da235
 +
 +	qopt = RTA_DATA(tb[TCA_PPETBL_PARMS]);
 +
-+	fprintf(f, "buffer/maxburst %s ", sprint_size(qopt->burst, b1));
-+	tc_print_rate(PRINT_FP, NULL, "rate %s ", qopt->rate);
-+	fprintf(f, "mtu %s ", sprint_size(qopt->mtu, b1));
++	print_size(PRINT_ANY, "burst", "buffer/maxburst %s ", qopt->burst);
++	tc_print_rate(PRINT_ANY, "rate", "rate %s ", qopt->rate);
++	print_size(PRINT_ANY, "mtu", "mtu %s ", qopt->mtu);
 +
 +	return 0;
 +}
@@ -629,7 +632,7 @@ index 0000000..b9da235
 +
 +	qopt = RTA_DATA(tb[TCA_PPEPRIO_PARMS]);
 +
-+	fprintf(f, "bands %u ", qopt->bands);
++	print_uint(PRINT_ANY, "bands", "bands %u ", qopt->bands);
 +
 +	return 0;
 +}
@@ -753,7 +756,7 @@ index 0000000..b9da235
 +
 +	qopt = RTA_DATA(tb[TCA_PPEWRR_CLASS_PARMS]);
 +
-+	fprintf(f, "quantum %up ", qopt->quantum);
++	print_uint(PRINT_ANY, "quantum", "quantum %up ", qopt->quantum);
 +	return 0;
 +}
 +
@@ -864,7 +867,6 @@ index 0000000..b9da235
 +{
 +	struct rtattr *tb[TCA_PPEWFQ_MAX + 1];
 +	struct tc_ppewfq_class_qopt *qopt;
-+	SPRINT_BUF(b1);
 +
 +	if (opt == NULL)
 +		return 0;
@@ -879,7 +881,7 @@ index 0000000..b9da235
 +
 +	qopt = RTA_DATA(tb[TCA_PPEWFQ_CLASS_PARMS]);
 +
-+	fprintf(f, "quantum %s ", sprint_size(qopt->quantum, b1));
++	print_size(PRINT_ANY, "quantum", "quantum %s ", qopt->quantum);
 +
 +	return 0;
 +}
@@ -968,7 +970,7 @@ index 0000000..b9da235
 +	qopt = RTA_DATA(tb[TCA_PPEHTB_QDISC_PARMS]);
 +
 +	if (qopt->r2q != 0)
-+		fprintf(f, "r2q %u ", qopt->r2q);
++		print_uint(PRINT_ANY, "r2q", "r2q %u ", qopt->r2q);
 +
 +	return 0;
 +}
@@ -1109,7 +1111,6 @@ index 0000000..b9da235
 +{
 +	struct rtattr *tb[TCA_PPEHTB_MAX + 1];
 +	struct tc_ppehtb_class_qopt *qopt;
-+	SPRINT_BUF(b1);
 +
 +	if (opt == NULL)
 +		return 0;
@@ -1124,13 +1125,13 @@ index 0000000..b9da235
 +
 +	qopt = RTA_DATA(tb[TCA_PPEHTB_CLASS_PARMS]);
 +
-+	fprintf(f, "burst %s ", sprint_size(qopt->burst, b1));
-+	tc_print_rate(PRINT_FP, NULL, "rate %s ", qopt->rate);
-+	fprintf(f, "cburst %s ", sprint_size(qopt->cburst, b1));
-+	tc_print_rate(PRINT_FP, NULL, "crate %s ", qopt->crate);
-+	fprintf(f, "priority %u ", qopt->priority);
-+	fprintf(f, "quantum %s ", sprint_size(qopt->quantum, b1));
-+	fprintf(f, "overhead %s ", sprint_size(qopt->overhead, b1));
++	print_size(PRINT_ANY, "burst", "burst %s ", qopt->burst);
++	tc_print_rate(PRINT_ANY, "rate", "rate %s ", qopt->rate);
++	print_size(PRINT_ANY, "cburst", "cburst %s ", qopt->cburst);
++	tc_print_rate(PRINT_ANY, "crate", "crate %s ", qopt->crate);
++	print_uint(PRINT_ANY, "priority", "priority %u ", qopt->priority);
++	print_size(PRINT_ANY, "quantum", "quantum %s ", qopt->quantum);
++	print_size(PRINT_ANY, "overhead", "overhead %s ", qopt->overhead);
 +
 +	return 0;
 +}
@@ -1146,4 +1147,3 @@ index 0000000..b9da235
 +
 -- 
 2.17.1
-
