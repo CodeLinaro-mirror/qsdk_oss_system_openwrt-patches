@@ -10,6 +10,17 @@
 #     -> ptp4l  (WAN/eth0, slave mode)       -- syncs eth0 PHC from external master
 #     -> ts2phc (eth0 PHC -> linked-up XGMAC and external Ethernet PHY PHCs)
 #     -> phc2sys (XGMAC PHC -> system clock) -- keeps system time in sync
+#   The ts2phc source is always the PHC ptp4l runs on:
+#   - ptp4l on the XGMAC PHC: ts2phc syncs the other linked-up XGMAC and
+#     external PHY PHCs from it, and phc2sys syncs the system clock from the
+#     same XGMAC PHC (pps_in_source is set to xgmac).
+#   - ptp4l on a PHY PHC: ts2phc syncs the XGMAC PHC(s) from it, and
+#     phc2sys syncs the system clock from the XGMAC PHC on the ptp4l
+#     netdev, else from the first linked-up XGMAC PHC.
+#   phc2sys only falls back to a PHY PHC when no XGMAC PHC is available.
+#   Manual ts2phc_src_phc / ts2phc_dst_phc / phc2sys_src_phc always win.
+#   The IPQ52xx internal PHY PHC and the PON PHC are only ever the ts2phc
+#   source, never an auto-detected destination.
 #
 # Repeater mode (option mode 'repeater'):
 #   ath12k_ptp WiFi PHC (synced to the upstream AP by the WiFi driver)
@@ -139,6 +150,39 @@ get_netdev_for_phc() {
 }
 
 # ---------------------------------------------------------------------------
+# Helper: check whether a PHC is an nss-dp XGMAC PHC
+#
+# Usage: is_xgmac_phc /dev/ptpX
+# ---------------------------------------------------------------------------
+is_xgmac_phc() {
+	case "$(cat "/sys/class/ptp/${1#/dev/}/clock_name" 2>/dev/null)" in
+		*xgmac*|*XGMAC*) return 0 ;;
+	esac
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# Helper: print the PHC ptp4l runs on
+#
+# Usage: get_ptp4l_phc <interface> [ptp4l_phc_dev]
+#
+# Prints ptp4l_phc_dev if set (passed to ptp4l as -p), else the PHC of
+# <interface> reported by ethtool -T.  Prints nothing if neither is found.
+# ---------------------------------------------------------------------------
+get_ptp4l_phc() {
+	local phc_num
+
+	if [ -n "$2" ]; then
+		echo "$2"
+		return 0
+	fi
+
+	phc_num=$(get_phc_num_for_iface "$1")
+	[ -n "$phc_num" ] || return 1
+	echo "/dev/ptp${phc_num}"
+}
+
+# ---------------------------------------------------------------------------
 # Helper: find all linked-up Ethernet PHC devices (XGMAC and external PHY)
 #
 # Usage: find_eth_ptp_devs [exclude PHC]
@@ -147,8 +191,8 @@ get_netdev_for_phc() {
 # "xgmac" (nss-dp XGMAC) or is "qca8xxx_phc" (external QCA8xxx PHY) and
 # whose netdev operstate is up.  The PHC given as argument (the ts2phc
 # source) is skipped.  Used as the ts2phc destinations.  The IPQ52xx
-# internal PHY PHC ("internal_phc") is never a destination; it can only be
-# the ts2phc source.
+# internal PHY PHC ("internal_phc") and the PON PHC ("PON_PTP") are never
+# auto-detected as destinations; they can only be the ts2phc source.
 # ---------------------------------------------------------------------------
 find_eth_ptp_devs() {
 	local exclude="$1"
@@ -182,27 +226,29 @@ iface_has_ip() {
 }
 
 # ---------------------------------------------------------------------------
-# Helper: configure the XGMAC PPS input mux where the SoC has one (ipq5210).
+# Helper: configure the XGMAC PPS input source (ipq5210, ipq9650).
 #
 # The XGMAC PPS input mux must be set before ts2phc starts.
 # The mux selects which PPS is fed to the XGMAC only; Ethernet PHYs have
 # their own PPS connection, so it is only configured when an XGMAC PHC is
 # one of the ts2phc destinations.
-# The mux is controlled via debugfs, which qca-nss-dp only creates on SoCs
-# that have the mux:
+# The source is selected via debugfs, which qca-nss-dp creates on ipq5210
+# and ipq9650:
 #   /sys/kernel/debug/qca-nss-dp/ptp/pps_in_source
 #
-# The correct value is derived from the ts2phc source PHC clock_name:
+# The correct value is derived from the ts2phc source PHC:
+#   XGMAC PHC                    ->  pps_in_source = "xgmac" (PPE XGMAC
+#                                    port PPS output, pps_in_sel 1)
 #   clock_name = "internal_phc"  ->  pps_in_source = "internal_phy"
 #   clock_name = "PON_PTP"       ->  pps_in_source = "pon_mac"
 #   anything else                ->  pps_in_source = "external_phy" (default)
+# "internal_phy" and "pon_mac" exist on ipq5210 only.
 # In ap mode the source is the PHC ptp4l runs on, so ptp4l on the internal
 # PHY selects "internal_phy" and ptp4l on an external PHY "external_phy".
 # In repeater mode the ath12k_ptp WiFi PPS enters via GPIO, the same as an
 # external PHY, so it selects "external_phy" as well.
 #
-# SoCs without the mux (e.g. ipq9650) do not create the file and need no
-# configuration.
+# Other SoCs do not create the file and need no configuration.
 # A manual override is available via the UCI option pps_in_source.
 # ---------------------------------------------------------------------------
 configure_pps_source() {
@@ -226,14 +272,18 @@ configure_pps_source() {
 	ptp_num="${src_phc#/dev/ptp}"
 	clock_name=$(cat "/sys/class/ptp/ptp${ptp_num}/clock_name" 2>/dev/null)
 
-	case "$clock_name" in
-		internal_phc)
-			pps_source="internal_phy" ;;
-		PON_PTP)
-			pps_source="pon_mac" ;;
-		*)
-			pps_source="external_phy" ;;
-	esac
+	if is_xgmac_phc "$src_phc"; then
+		pps_source="xgmac"
+	else
+		case "$clock_name" in
+			internal_phc)
+				pps_source="internal_phy" ;;
+			PON_PTP)
+				pps_source="pon_mac" ;;
+			*)
+				pps_source="external_phy" ;;
+		esac
+	fi
 
 	echo "$pps_source" > "$debugfs"
 	logger -t ptp -p info \
@@ -462,13 +512,14 @@ EOF
 					"ts2phc source PHC: $src_phc (ath12k_ptp, repeater mode)"
 			fi
 		else
-			local ptp4l_phc_num
-			ptp4l_phc_num=$(get_phc_num_for_iface "$interface")
-			if [ -z "$ptp4l_phc_num" ]; then
+			# ap mode: the source is always the PHC ptp4l runs on
+			src_phc=$(get_ptp4l_phc "$interface" "$ptp4l_phc_dev")
+			if [ -z "$src_phc" ]; then
 				logger -t ptp -p warn \
 					"Skipping ts2phc: no hardware PHC found for $interface (set ts2phc_src_phc to override)"
 			else
-				src_phc="/dev/ptp${ptp4l_phc_num}"
+				logger -t ptp -p info \
+					"ts2phc source PHC: $src_phc (ptp4l PHC)"
 			fi
 		fi
 
@@ -506,15 +557,14 @@ EOF
 			xgmac_phc="$dsts"
 			logger -t ptp -p info \
 				"ts2phc: $src_phc -> $xgmac_phc"
-			# Configure the XGMAC PPS input mux (ipq5210 only).  The mux
-			# only feeds the XGMAC; Ethernet PHYs have their own PPS input,
-			# so it is left alone when no XGMAC PHC is a destination.
+			# Configure the XGMAC PPS input source (ipq5210 and ipq9650).
+			# It only feeds the XGMAC; Ethernet PHYs have their own PPS
+			# input, so it is left alone when no XGMAC PHC is a destination.
 			for dst in $xgmac_phc; do
-				case "$(cat "/sys/class/ptp/${dst#/dev/}/clock_name" 2>/dev/null)" in
-					*xgmac*|*XGMAC*)
-						configure_pps_source "$src_phc" "$pps_in_source"
-						break ;;
-				esac
+				if is_xgmac_phc "$dst"; then
+					configure_pps_source "$src_phc" "$pps_in_source"
+					break
+				fi
 			done
 			ts2phc_ready=1
 		fi
@@ -579,41 +629,62 @@ EOF
 	local phc2sys_src=""
 
 	if [ "$run_phc2sys" = "1" ] && [ -x /usr/sbin/phc2sys ]; then
+		# Manual phc2sys_src_phc always wins.  Otherwise prefer an XGMAC
+		# PHC:
+		#   1. the ts2phc source if it is an XGMAC PHC (ptp4l on the XGMAC)
+		#   2. else the XGMAC ts2phc destination on the ptp4l netdev
+		#      ('interface', ap mode)
+		#   3. else the first linked-up XGMAC ts2phc destination
+		#   4. else the ts2phc source itself
+		# The ts2phc source and destinations are the resolved ones, i.e.
+		# ts2phc_src_phc / ts2phc_dst_phc when set.  Rules 2 and 3 need
+		# ts2phc running, otherwise the XGMAC PHC is not synced.
+		local ts_src="" first_xgmac="" phc2sys_why=""
+
 		if [ -n "$phc2sys_src_phc" ]; then
 			phc2sys_src="$phc2sys_src_phc"
-			logger -t ptp -p info "phc2sys source PHC: $phc2sys_src"
-		elif [ "$ts2phc_ready" = "1" ]; then
-			# ts2phc is running: sync from the XGMAC destination of the
-			# ptp4l interface (ap mode), else the first XGMAC destination,
-			# else the first destination if none is an XGMAC PHC
-			local first_xgmac=""
-			for dst in $xgmac_phc; do
-				case "$(cat "/sys/class/ptp/${dst#/dev/}/clock_name" 2>/dev/null)" in
-					*xgmac*|*XGMAC*) ;;
-					*) continue ;;
-				esac
-				[ -z "$first_xgmac" ] && first_xgmac="$dst"
-				if [ "$mode" != "repeater" ] && \
-				   [ -d "/sys/class/ptp/${dst#/dev/}/device/net/$interface" ]; then
-					phc2sys_src="$dst"
-					break
-				fi
-			done
-			[ -z "$phc2sys_src" ] && phc2sys_src="$first_xgmac"
-			[ -z "$phc2sys_src" ] && phc2sys_src="${xgmac_phc%% *}"
-			logger -t ptp -p info "phc2sys source PHC: $phc2sys_src"
-		elif [ -n "$ts2phc_src_phc" ]; then
-			phc2sys_src="$ts2phc_src_phc"
-			logger -t ptp -p info "phc2sys using ts2phc_src_phc: $phc2sys_src"
-		elif [ "$mode" = "repeater" ]; then
-			# No ts2phc: sync directly from the ath12k_ptp PHC
-			phc2sys_src=$(find_ath12k_ptp_devs | head -1)
+			phc2sys_why="phc2sys_src_phc"
 		else
-			# No ts2phc: sync directly from ptp4l's PHC
-			local ptp4l_phc_num
-			ptp4l_phc_num=$(get_phc_num_for_iface "$interface")
-			[ -n "$ptp4l_phc_num" ] && phc2sys_src="/dev/ptp${ptp4l_phc_num}"
+			if [ "$ts2phc_ready" = "1" ]; then
+				ts_src="$src_phc"
+			elif [ -n "$ts2phc_src_phc" ]; then
+				ts_src="$ts2phc_src_phc"
+			elif [ "$mode" = "repeater" ]; then
+				ts_src=$(find_ath12k_ptp_devs | head -1)
+			else
+				ts_src=$(get_ptp4l_phc "$interface" "$ptp4l_phc_dev")
+			fi
+
+			if [ -n "$ts_src" ] && is_xgmac_phc "$ts_src"; then
+				phc2sys_src="$ts_src"
+				phc2sys_why="XGMAC ts2phc source"
+			elif [ "$ts2phc_ready" = "1" ]; then
+				for dst in $xgmac_phc; do
+					is_xgmac_phc "$dst" || continue
+					[ -z "$first_xgmac" ] && first_xgmac="$dst"
+					if [ "$mode" != "repeater" ] && \
+					   [ -d "/sys/class/ptp/${dst#/dev/}/device/net/$interface" ]; then
+						phc2sys_src="$dst"
+						phc2sys_why="XGMAC of $interface"
+						break
+					fi
+				done
+				if [ -z "$phc2sys_src" ] && [ -n "$first_xgmac" ]; then
+					phc2sys_src="$first_xgmac"
+					phc2sys_why="first linked-up XGMAC"
+				fi
+			fi
+
+			if [ -z "$phc2sys_src" ] && [ -n "$ts_src" ]; then
+				phc2sys_src="$ts_src"
+				phc2sys_why="ts2phc source"
+				is_xgmac_phc "$ts_src" || logger -t ptp -p info \
+					"No XGMAC PHC synced by ptp4l or ts2phc; phc2sys uses the ts2phc source"
+			fi
 		fi
+
+		[ -n "$phc2sys_src" ] && logger -t ptp -p info \
+			"phc2sys source PHC: $phc2sys_src ($phc2sys_why)"
 
 		if [ -z "$phc2sys_src" ]; then
 			logger -t ptp -p warn \
