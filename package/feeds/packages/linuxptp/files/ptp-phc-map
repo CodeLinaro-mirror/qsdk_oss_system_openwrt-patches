@@ -18,18 +18,152 @@
 #   CLOCK_NAME  clock_name from sysfs (/sys/class/ptp/ptpN/clock_name)
 #   SOURCE      how the association was discovered (sysfs, ethtool, or both)
 #   OPERSTATE   interface link state (up / down / unknown)
+#   PPS_IN      PPS input (EXTTS) state of the PHC
+#   PPS_OUT     PPS output (PEROUT) state of the PHC
+#
+# PPS_IN / PPS_OUT values:
+#   on / off    enable state, read from
+#                 XGMAC PHC: /sys/kernel/debug/qca-nss-dp/ptp/stats_<mac_id>
+#                 PHY PHC:   /sys/class/ptp/ptpN/device/pps_state
+#   pin         ptp pin function assigned (EXTTS / PEROUT), the enable state
+#               is not readable (no debugfs, or a driver without pps_state)
+#   -           not supported by this PHC
+#   (gpioN:fF)  PHY TLMM PPS pin N, mux function F (0 = GPIO, 1 = PPS)
+#   !           enable state and GPIO mux disagree
+#
+# The XGMAC "PPS Output Enabled" bit is shared by all XGMACs, PPS_OUT of an
+# XGMAC PHC is only reported "on" when its ptp pin is assigned to PEROUT.
+# The QCE1204 PPS_IN pin is shared by the 4 ports of a chip, so a muxed
+# PPS_IN pin on a port with PPS_IN "off" is not flagged.
+#
+# Footer (when debugfs is mounted):
+#   XGMAC PPS    qca-nss-dp pps_in_source / pps_out_source / pps_out_mode
+#   SoC PPS pin  SoC TLMM pin muxed to the PPS function (pinmux-pins)
 #
 
 case "$1" in
 	-h|--help)
-		sed -n '/^# Usage:/,/^#$/{s/^# \{0,1\}//; p}' "$0"
+		awk '/^# Usage:/ { f = 1 } f && !/^#/ { exit }
+		     f { sub(/^# ?/, ""); print }' "$0"
 		exit 0 ;;
 esac
+
+DEBUGFS=/sys/kernel/debug
+NSSDP_PTP=$DEBUGFS/qca-nss-dp/ptp
 
 HAVE_ETHTOOL=1
 command -v ethtool >/dev/null 2>&1 || HAVE_ETHTOOL=0
 
-printf "%-10s %-8s %-20s %-14s %-10s\n" NETDEV PHC CLOCK_NAME SOURCE OPERSTATE
+FMT="%-10s %-8s %-20s %-14s %-10s %-14s %s\n"
+
+# Format the PHY pps_state of one direction: <state>[(gpio<n>:f<func>[!])]
+# $1 state, $2 gpio, $3 func, $4 "out" to also flag a muxed pin while off
+phy_pps_fmt() {
+	if [ -z "$2" ] || [ "$2" = "none" ]; then
+		printf "%s" "$1"
+		return
+	fi
+
+	if [ "$3" = "err" ]; then
+		printf "%s(gpio%s:err)" "$1" "$2"
+		return
+	fi
+
+	mark=""
+	case "$1" in
+		off) [ "$4" = "out" ] && [ "$3" != "0" ] && mark="!" ;;
+		*)   [ "$3" != "1" ] && mark="!" ;;
+	esac
+	printf "%s(gpio%s:f%s%s)" "$1" "$2" "$3" "$mark"
+}
+
+# Set pps_in / pps_out for PHC number $1
+phc_pps_info() {
+	p=/sys/class/ptp/ptp$1
+
+	n_ext=$(cat "$p/n_external_timestamps" 2>/dev/null)
+	n_per=$(cat "$p/n_periodic_outputs" 2>/dev/null)
+	pps_in=-
+	pps_out=-
+	[ "${n_ext:-0}" -gt 0 ] 2>/dev/null && pps_in=off
+	[ "${n_per:-0}" -gt 0 ] 2>/dev/null && pps_out=off
+
+	# ptp pin function: "<func> <chan>", 1 = EXTTS, 2 = PEROUT
+	pin_in=0
+	pin_out=0
+	for f in "$p"/pins/*; do
+		[ -f "$f" ] || continue
+		func=""
+		{ read -r func _ < "$f"; } 2>/dev/null
+		case "$func" in
+			1) pin_in=1 ;;
+			2) pin_out=1 ;;
+		esac
+	done
+	[ "$pin_in" = 1 ] && [ "$pps_in" != "-" ] && pps_in=pin
+	[ "$pin_out" = 1 ] && [ "$pps_out" != "-" ] && pps_out=pin
+
+	# PHY PHC: state and PHY TLMM pin mux from the qca-nss-phy driver
+	if [ -r "$p/device/pps_state" ]; then
+		s_in=""; s_out=""; g_in=""; g_out=""; f_in=""; f_out=""
+		while read -r kv rest; do
+			val=${kv#*=}
+			func=${rest#func=}
+			func=${func%% *}
+			case "${kv%%=*}" in
+				pps_in) s_in=$val ;;
+				pps_out) s_out=$val ;;
+				pps_in_gpio) g_in=$val; f_in=$func ;;
+				pps_out_gpio) g_out=$val; f_out=$func ;;
+			esac
+		done < "$p/device/pps_state"
+
+		if [ -n "$s_in" ] && [ "$pps_in" != "-" ]; then
+			pps_in=$(phy_pps_fmt "$s_in" "$g_in" "$f_in" in)
+		fi
+		if [ -n "$s_out" ] && [ "$pps_out" != "-" ]; then
+			pps_out=$(phy_pps_fmt "$s_out" "$g_out" "$f_out" out)
+		fi
+		return
+	fi
+
+	# XGMAC PHC: state from the qca-nss-dp debugfs
+	cname=$(cat "$p/clock_name" 2>/dev/null)
+	case "$cname" in
+		xgmac-ptp-*) ;;
+		*) return ;;
+	esac
+
+	stats="$NSSDP_PTP/stats_${cname#xgmac-ptp-}"
+	[ -r "$stats" ] || return
+
+	x_in=$(awk -F': *' '/^  PPS Enabled:/ { print $2; exit }' "$stats")
+	x_out=$(awk -F': *' '/^  PPS Output Enabled:/ { print $2; exit }' "$stats")
+
+	if [ "$pps_in" != "-" ] && [ -n "$x_in" ]; then
+		if [ "$x_in" = "Yes" ]; then pps_in=on; else pps_in=off; fi
+	fi
+	# PPS Output Enabled is shared by all XGMACs, use the pin to tell the owner
+	if [ "$pps_out" != "-" ] && [ -n "$x_out" ]; then
+		if [ "$x_out" = "Yes" ] && [ "$pin_out" = 1 ]; then
+			pps_out=on
+		else
+			pps_out=off
+		fi
+	fi
+}
+
+# Print a qca-nss-dp debugfs value, "n/a" when the platform has none
+nssdp_val() {
+	v=$(cat "$NSSDP_PTP/$1" 2>/dev/null)
+	case "$v" in
+		""|*" "*) printf "n/a" ;;
+		*) printf "%s" "$v" ;;
+	esac
+}
+
+# shellcheck disable=SC2059
+printf "$FMT" NETDEV PHC CLOCK_NAME SOURCE OPERSTATE PPS_IN PPS_OUT
 
 rows=0
 seen_phcs=""
@@ -75,8 +209,11 @@ for i in $(find /sys/class/net -maxdepth 1 -mindepth 1 | sort); do
 		[ "$phc" = "$ephc" ] && src="${src:+$src,}ethtool"
 		[ -z "$src" ] && src="unknown"
 
-		printf "%-10s %-8s %-20s %-14s %-10s\n" \
-			"$iface" "ptp$phc" "$clock_name" "$src" "$operstate"
+		phc_pps_info "$phc"
+
+		# shellcheck disable=SC2059
+		printf "$FMT" "$iface" "ptp$phc" "$clock_name" "$src" \
+			"$operstate" "$pps_in" "$pps_out"
 		case " $seen_phcs " in
 			*" $phc "*) ;;
 			*) seen_phcs="$seen_phcs $phc" ;;
@@ -94,11 +231,41 @@ for p in /sys/class/ptp/ptp*; do
 	esac
 	clock_name=$(cat "$p/clock_name" 2>/dev/null)
 	[ -z "$clock_name" ] && clock_name="(unknown)"
-	printf "%-10s %-8s %-20s %-14s %-10s\n" \
-		"-" "ptp$phc" "$clock_name" "none" "-"
+
+	phc_pps_info "$phc"
+
+	# shellcheck disable=SC2059
+	printf "$FMT" "-" "ptp$phc" "$clock_name" "none" "-" \
+		"$pps_in" "$pps_out"
 	rows=$((rows + 1))
 done
 
 if [ "$rows" -eq 0 ]; then
 	printf "(no PHC-to-interface associations found)\n" >&2
 fi
+
+# Footer: platform-wide PPS routing, only available with debugfs mounted
+footer=""
+if [ -d "$NSSDP_PTP" ]; then
+	line="XGMAC PPS:   in_source=$(nssdp_val pps_in_source)"
+	[ -e "$NSSDP_PTP/pps_out_source" ] && \
+		line="$line out_source=$(nssdp_val pps_out_source)"
+	footer="$line out_mode=$(nssdp_val pps_out_mode)"
+fi
+
+if [ -d "$DEBUGFS/pinctrl" ]; then
+	soc=""
+	for f in "$DEBUGFS"/pinctrl/*/pinmux-pins; do
+		[ -r "$f" ] || continue
+		m=$(grep -E ' function (tsn|pps) ' "$f" 2>/dev/null)
+		[ -n "$m" ] && soc="${soc:+$soc
+}$m"
+	done
+	[ -z "$soc" ] && soc="not muxed"
+	soc=$(printf "%s\n" "$soc" | sed '1s/^/SoC PPS pin: /; 2,$s/^/             /')
+	footer="${footer:+$footer
+}$soc"
+fi
+
+[ -n "$footer" ] && printf "\n%s\n" "$footer"
+exit 0

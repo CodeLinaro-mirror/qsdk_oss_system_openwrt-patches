@@ -21,6 +21,9 @@
 #   Manual ts2phc_src_phc / ts2phc_dst_phc / phc2sys_src_phc always win.
 #   The IPQ52xx internal PHY PHC and the PON PHC are only ever the ts2phc
 #   source, never an auto-detected destination.
+#   Auto-detected ts2phc destinations (and an auto-picked phc2sys source)
+#   follow the link state: ptp-sequencer re-detects the linked-up Ethernet
+#   PHCs and restarts ts2phc (and phc2sys) only, ptp4l is not restarted.
 #
 # Repeater mode (option mode 'repeater'):
 #   ath12k_ptp WiFi PHC (synced to the upstream AP by the WiFi driver)
@@ -158,6 +161,19 @@ is_xgmac_phc() {
 	case "$(cat "/sys/class/ptp/${1#/dev/}/clock_name" 2>/dev/null)" in
 		*xgmac*|*XGMAC*) return 0 ;;
 	esac
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# Helper: check whether any nss-dp XGMAC PHC exists, linked up or not
+# ---------------------------------------------------------------------------
+has_xgmac_phc() {
+	local ptp_sysfs
+
+	for ptp_sysfs in /sys/class/ptp/ptp*; do
+		[ -d "$ptp_sysfs" ] || continue
+		is_xgmac_phc "/dev/${ptp_sysfs##*/}" && return 0
+	done
 	return 1
 }
 
@@ -491,10 +507,12 @@ EOF
 	# command line via --ts2phc-src and --ts2phc-dst to the sequencer.
 	# ts2phc_dst_phc may list several PHCs (space-separated); xgmac_phc then
 	# holds that list.  Otherwise the destinations are all linked-up XGMAC
-	# and external Ethernet PHY PHCs.  The source is the ptp4l PHC in ap
-	# mode and the ath12k_ptp PHC in repeater mode.
+	# and external Ethernet PHY PHCs (dst_auto=1); ptp-sequencer then
+	# re-detects them while running, so ts2phc is also set up when none is
+	# linked up yet.  The source is the ptp4l PHC in ap mode and the
+	# ath12k_ptp PHC in repeater mode.
 	# =========================================================================
-	local ts2phc_ready=0
+	local ts2phc_ready=0 dst_auto=0
 	local src_phc="" xgmac_phc="" dst dsts=""
 
 	if [ "$run_ts2phc" = "1" ] && [ -x /usr/sbin/ts2phc ]; then
@@ -530,6 +548,7 @@ EOF
 			xgmac_phc="$ts2phc_dst_phc"
 			logger -t ptp -p info "ts2phc destination PHC(s): $xgmac_phc"
 		else
+			dst_auto=1
 			xgmac_phc=$(find_eth_ptp_devs "$src_phc" | tr '\n' ' ')
 			xgmac_phc="${xgmac_phc% }"
 		fi
@@ -547,26 +566,38 @@ EOF
 
 		if [ -z "$src_phc" ]; then
 			: # already logged
-		elif [ -z "$xgmac_phc" ]; then
-			logger -t ptp -p warn \
-				"Skipping ts2phc: no destination PHC found (set ts2phc_dst_phc to override)"
-		elif [ -z "$dsts" ]; then
-			logger -t ptp -p info \
-				"No destination PHC other than the source ($src_phc); ts2phc not needed"
-		else
+		elif [ -n "$dsts" ] || [ "$dst_auto" = "1" ]; then
 			xgmac_phc="$dsts"
-			logger -t ptp -p info \
-				"ts2phc: $src_phc -> $xgmac_phc"
+			if [ -n "$xgmac_phc" ]; then
+				logger -t ptp -p info \
+					"ts2phc: $src_phc -> $xgmac_phc"
+			else
+				logger -t ptp -p info \
+					"ts2phc: $src_phc -> no destination linked up yet; ts2phc waits for link"
+			fi
 			# Configure the XGMAC PPS input source (ipq5210 and ipq9650).
 			# It only feeds the XGMAC; Ethernet PHYs have their own PPS
 			# input, so it is left alone when no XGMAC PHC is a destination.
-			for dst in $xgmac_phc; do
-				if is_xgmac_phc "$dst"; then
+			# Auto-detected destinations follow the link state, so the
+			# mux is then set whenever an XGMAC PHC exists.
+			if [ "$dst_auto" = "1" ]; then
+				has_xgmac_phc && \
 					configure_pps_source "$src_phc" "$pps_in_source"
-					break
-				fi
-			done
+			else
+				for dst in $xgmac_phc; do
+					if is_xgmac_phc "$dst"; then
+						configure_pps_source "$src_phc" "$pps_in_source"
+						break
+					fi
+				done
+			fi
 			ts2phc_ready=1
+		elif [ -z "$xgmac_phc" ]; then
+			logger -t ptp -p warn \
+				"Skipping ts2phc: no destination PHC found (set ts2phc_dst_phc to override)"
+		else
+			logger -t ptp -p info \
+				"No destination PHC other than the source ($src_phc); ts2phc not needed"
 		fi
 	fi
 
@@ -639,7 +670,11 @@ EOF
 		# The ts2phc source and destinations are the resolved ones, i.e.
 		# ts2phc_src_phc / ts2phc_dst_phc when set.  Rules 2 and 3 need
 		# ts2phc running, otherwise the XGMAC PHC is not synced.
+		# With auto-detected ts2phc destinations, rules 2-4 are applied
+		# again by ptp-sequencer when the linked-up set changes
+		# (phc2sys_auto, phc2sys_pref is the XGMAC PHC of 'interface').
 		local ts_src="" first_xgmac="" phc2sys_why=""
+		local phc2sys_auto=0 phc2sys_pref="" ptp_sysfs
 
 		if [ -n "$phc2sys_src_phc" ]; then
 			phc2sys_src="$phc2sys_src_phc"
@@ -680,6 +715,20 @@ EOF
 				phc2sys_why="ts2phc source"
 				is_xgmac_phc "$ts_src" || logger -t ptp -p info \
 					"No XGMAC PHC synced by ptp4l or ts2phc; phc2sys uses the ts2phc source"
+			fi
+
+			# Rules 2-4 depend on the linked-up ts2phc destinations
+			if [ -n "$phc2sys_src" ] && [ "$ts2phc_ready" = "1" ] && \
+			   [ "$dst_auto" = "1" ] && ! is_xgmac_phc "$ts_src"; then
+				phc2sys_auto=1
+				if [ "$mode" != "repeater" ]; then
+					for ptp_sysfs in /sys/class/ptp/ptp*; do
+						[ -d "$ptp_sysfs/device/net/$interface" ] || continue
+						is_xgmac_phc "/dev/${ptp_sysfs##*/}" || continue
+						phc2sys_pref="/dev/${ptp_sysfs##*/}"
+						break
+					done
+				fi
 			fi
 		fi
 
@@ -724,6 +773,9 @@ EOF
 				for dst in $xgmac_phc; do
 					procd_append_param command --ts2phc-dst "$dst"
 				done
+				# Let the sequencer follow the link state
+				[ "$dst_auto" = "1" ] && \
+					procd_append_param command --ts2phc-auto-dst
 				[ -n "$ts2phc_opts" ] && \
 					procd_append_param command --ts2phc-opts "$ts2phc_opts"
 			fi
@@ -741,6 +793,11 @@ EOF
 			# phc2sys args
 			if [ -n "$phc2sys_src" ]; then
 				procd_append_param command --phc2sys-src "$phc2sys_src"
+				if [ "$phc2sys_auto" = "1" ]; then
+					procd_append_param command --phc2sys-auto-src
+					[ -n "$phc2sys_pref" ] && \
+						procd_append_param command --phc2sys-pref "$phc2sys_pref"
+				fi
 				procd_append_param command --phc2sys-step "$step_threshold"
 				# The ath12k_ptp PHC runs on UTC, not TAI, so the
 				# repeater chain needs no UTC-TAI correction

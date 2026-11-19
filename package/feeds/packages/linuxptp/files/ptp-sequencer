@@ -25,6 +25,12 @@
 #        PHC step after link recovery misaligns the PPS output, causing the
 #        XGMAC driver to reject pulses as "PPS glitch".
 #      - If ts2phc or phc2sys exit unexpectedly, restart them.
+#      - With --ts2phc-auto-dst, re-detect the linked-up Ethernet PHCs
+#        (XGMAC and external PHY) every check.  When the set changes (seen
+#        on DST_CHECK_DEBOUNCE consecutive checks), restart ts2phc only on
+#        the new set; with --phc2sys-auto-src, also re-pick the phc2sys
+#        source and restart phc2sys if it changed.  ptp4l is not touched,
+#        it follows the link state itself (rtnetlink).
 #   8. Exit cleanly on SIGTERM (procd will respawn the whole chain)
 #
 # ts2phc liveness is tracked via PID files; phc2sys via killall -0 (no pkill).
@@ -47,7 +53,10 @@ TS2PHC_OPTS=""
 TS2PHC_WIFI_SRC=""
 TS2PHC_WIFI_DSTS=""      # space-separated list of WiFi PHC destinations
 TS2PHC_WIFI_OPTS=""
+TS2PHC_AUTO_DST=0         # set via --ts2phc-auto-dst: follow the linked-up Ethernet PHCs
 PHC2SYS_SRC=""
+PHC2SYS_AUTO_SRC=0        # set via --phc2sys-auto-src: re-pick PHC2SYS_SRC on dst changes
+PHC2SYS_PREF=""           # preferred auto phc2sys source (XGMAC PHC of the ptp4l netdev)
 PHC2SYS_STEP="0.128"
 PHC2SYS_OPTS=""
 PHC2SYS_UTC_OFFSET=""     # fixed phc2sys -O value; empty = query ptp4l via pmc
@@ -60,6 +69,7 @@ PTP4L_LOST_THRESH=5000   # ns - ptp4l considered lost when |offset| > this
 PTP4L_LOST_COUNT=3       # consecutive large-offset readings before declaring lost
 TS2PHC_SYNC_TIMEOUT=120  # seconds to wait for ts2phc to sync before starting phc2sys
 TS2PHC_SYNC_THRESHOLD=1000  # ns - ts2phc considered synced when |offset| < this
+DST_CHECK_DEBOUNCE=2     # consecutive monitor checks a new ts2phc dst set must be seen
 
 # PID files for the two ts2phc instances (avoids killall conflicts)
 TS2PHC_PID_FILE=/var/run/ts2phc.pid
@@ -72,9 +82,12 @@ TS2PHC_WIFI_STATUS_FILE=/var/run/ts2phc-wifi.status
 RUNNING=1
 
 # Sentinel tags written to syslog just before each ts2phc instance starts.
-# Uses the sequencer PID so they are unique across sequencer restarts.
-TS2PHC_SENTINEL="ts2phc-start-$$"
-TS2PHC_WIFI_SENTINEL="ts2phc-wifi-start-$$"
+# Uses the sequencer PID and a per-start counter so they are unique across
+# sequencer and ts2phc restarts (start_ts2phc*() update them).
+TS2PHC_START_SEQ=0
+TS2PHC_WIFI_START_SEQ=0
+TS2PHC_SENTINEL="ts2phc-start-$$-0"
+TS2PHC_WIFI_SENTINEL="ts2phc-wifi-start-$$-0"
 
 # ---------------------------------------------------------------------------
 # Parse command-line arguments
@@ -87,7 +100,10 @@ while [ $# -gt 0 ]; do
 		--ts2phc-wifi-src)     TS2PHC_WIFI_SRC="$2";                     shift 2 ;;
 		--ts2phc-wifi-dst)     TS2PHC_WIFI_DSTS="$TS2PHC_WIFI_DSTS $2"; shift 2 ;;
 		--ts2phc-wifi-opts)    TS2PHC_WIFI_OPTS="$2";                    shift 2 ;;
+		--ts2phc-auto-dst)     TS2PHC_AUTO_DST=1;                        shift ;;
 		--phc2sys-src)         PHC2SYS_SRC="$2";                         shift 2 ;;
+		--phc2sys-auto-src)    PHC2SYS_AUTO_SRC=1;                       shift ;;
+		--phc2sys-pref)        PHC2SYS_PREF="$2";                        shift 2 ;;
 		--phc2sys-step)        PHC2SYS_STEP="$2";                        shift 2 ;;
 		--phc2sys-opts)        PHC2SYS_OPTS="$2";                        shift 2 ;;
 		--phc2sys-utc-offset)  PHC2SYS_UTC_OFFSET="$2";                  shift 2 ;;
@@ -442,6 +458,8 @@ start_ts2phc() {
 		"ptp-sequencer: starting ts2phc -s $TS2PHC_SRC$dst_c_args"
 	rm -f "$TS2PHC_STATUS_FILE"
 	# Write sentinel to syslog so stale lines can be ignored
+	TS2PHC_START_SEQ=$((TS2PHC_START_SEQ + 1))
+	TS2PHC_SENTINEL="ts2phc-start-$$-$TS2PHC_START_SEQ"
 	[ "$DAEMON_LOG" = "1" ] && \
 		logger -t ts2phc -p user.info "=== ${TS2PHC_SENTINEL} ==="
 	# sh -c creates a new process where $$ is its own PID; after exec, ts2phc
@@ -474,6 +492,8 @@ start_ts2phc_wifi() {
 		"ptp-sequencer: starting ts2phc-wifi -s $TS2PHC_WIFI_SRC$wifi_c_args"
 	rm -f "$TS2PHC_WIFI_STATUS_FILE"
 	# Write sentinel to syslog so stale lines can be ignored
+	TS2PHC_WIFI_START_SEQ=$((TS2PHC_WIFI_START_SEQ + 1))
+	TS2PHC_WIFI_SENTINEL="ts2phc-wifi-start-$$-$TS2PHC_WIFI_START_SEQ"
 	[ "$DAEMON_LOG" = "1" ] && \
 		logger -t ts2phc-wifi -p user.info "=== ${TS2PHC_WIFI_SENTINEL} ==="
 	# shellcheck disable=SC2086
@@ -561,6 +581,166 @@ stop_ts2phc_phc2sys() {
 }
 
 # ---------------------------------------------------------------------------
+# Stop the main ts2phc instance only (ts2phc-wifi and phc2sys keep running)
+# ---------------------------------------------------------------------------
+stop_ts2phc_only() {
+	kill "$(cat "$TS2PHC_PID_FILE" 2>/dev/null)" 2>/dev/null
+	rm -f "$TS2PHC_PID_FILE" "$TS2PHC_STATUS_FILE"
+	sleep 1
+}
+
+# ---------------------------------------------------------------------------
+# Stop phc2sys only
+# ---------------------------------------------------------------------------
+stop_phc2sys() {
+	killall -q phc2sys 2>/dev/null
+	sleep 1
+}
+
+# ---------------------------------------------------------------------------
+# Helpers to find the linked-up Ethernet PHCs, kept in line with ptp.init
+# (get_netdev_for_phc, is_xgmac_phc, find_eth_ptp_devs).
+#
+# get_netdev_for_phc: XGMAC PHCs list their netdev under device/net/, PHY
+# PHCs (MDIO device) under device/attached_dev.
+# ---------------------------------------------------------------------------
+get_netdev_for_phc() {
+	local ptp_sysfs="/sys/class/ptp/${1#/dev/}"
+	local net_sysfs
+
+	for net_sysfs in "$ptp_sysfs"/device/net/*; do
+		[ -d "$net_sysfs" ] || continue
+		basename "$net_sysfs"
+		return 0
+	done
+
+	if [ -L "$ptp_sysfs/device/attached_dev" ]; then
+		basename "$(readlink "$ptp_sysfs/device/attached_dev")"
+		return 0
+	fi
+
+	return 1
+}
+
+is_xgmac_phc() {
+	case "$(cat "/sys/class/ptp/${1#/dev/}/clock_name" 2>/dev/null)" in
+		*xgmac*|*XGMAC*) return 0 ;;
+	esac
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# Print the linked-up XGMAC and external PHY PHCs other than TS2PHC_SRC,
+# sorted and space-separated, so that sets compare as strings.  Silent:
+# called on every monitor check.
+# ---------------------------------------------------------------------------
+scan_eth_dsts() {
+	local ptp_sysfs dev iface
+
+	for ptp_sysfs in /sys/class/ptp/ptp*; do
+		[ -f "$ptp_sysfs/clock_name" ] || continue
+		dev="/dev/${ptp_sysfs##*/}"
+		[ "$dev" = "$TS2PHC_SRC" ] && continue
+		case "$(cat "$ptp_sysfs/clock_name" 2>/dev/null)" in
+			*xgmac*|*XGMAC*|qca8xxx_phc) ;;
+			*) continue ;;
+		esac
+		iface=$(get_netdev_for_phc "$dev")
+		[ -n "$iface" ] || continue
+		[ "$(cat "/sys/class/net/$iface/operstate" 2>/dev/null)" = "up" ] && \
+			echo "$dev"
+	done | sort | tr '\n' ' ' | sed 's/ $//'
+}
+
+# Normalise a PHC list to the scan_eth_dsts form
+sort_phcs() {
+	# shellcheck disable=SC2086
+	printf '%s\n' $1 | sort | tr '\n' ' ' | sed 's/ $//'
+}
+
+# ---------------------------------------------------------------------------
+# Re-pick the auto phc2sys source from the ts2phc destinations, in the same
+# order as ptp.init: the XGMAC PHC of the ptp4l netdev, else the current
+# source if still a destination, else the first XGMAC destination, else the
+# ts2phc source.
+# ---------------------------------------------------------------------------
+pick_phc2sys_src() {
+	local dev
+
+	for dev in $TS2PHC_DST; do
+		[ "$dev" = "$PHC2SYS_PREF" ] && { echo "$dev"; return; }
+	done
+	for dev in $TS2PHC_DST; do
+		[ "$dev" = "$PHC2SYS_SRC" ] && { echo "$dev"; return; }
+	done
+	for dev in $TS2PHC_DST; do
+		is_xgmac_phc "$dev" && { echo "$dev"; return; }
+	done
+	echo "$TS2PHC_SRC"
+}
+
+# ---------------------------------------------------------------------------
+# Follow the linked-up Ethernet PHCs (--ts2phc-auto-dst only)
+#
+# Usage: refresh_ts2phc_dsts <debounce> <restart>
+#   debounce  1: a new set must be seen on DST_CHECK_DEBOUNCE consecutive
+#             calls before it is applied (link flaps cause no restarts);
+#             0: apply it at once
+#   restart   1: restart ts2phc (and phc2sys if its auto source changes);
+#             0: only update TS2PHC_DST / PHC2SYS_SRC (nothing running)
+# ---------------------------------------------------------------------------
+DST_PENDING=""
+DST_PENDING_COUNT=0
+
+refresh_ts2phc_dsts() {
+	local debounce="$1" restart="$2" new new_src
+
+	[ "$TS2PHC_AUTO_DST" = "1" ] && [ -n "$TS2PHC_SRC" ] || return 0
+
+	new=$(scan_eth_dsts)
+	if [ "$new" = "$(sort_phcs "$TS2PHC_DST")" ]; then
+		DST_PENDING=""
+		DST_PENDING_COUNT=0
+		return 0
+	fi
+
+	if [ "$debounce" = "1" ]; then
+		if [ "$new" != "$DST_PENDING" ]; then
+			DST_PENDING="$new"
+			DST_PENDING_COUNT=1
+		else
+			DST_PENDING_COUNT=$((DST_PENDING_COUNT + 1))
+		fi
+		[ "$DST_PENDING_COUNT" -ge "$DST_CHECK_DEBOUNCE" ] || return 0
+	fi
+	DST_PENDING=""
+	DST_PENDING_COUNT=0
+
+	logger -t ptp -p info \
+		"ptp-sequencer: ts2phc destinations: ${TS2PHC_DST:-none} -> ${new:-none}"
+	[ "$restart" = "1" ] && stop_ts2phc_only
+	TS2PHC_DST="$new"
+
+	if [ "$restart" = "1" ] && [ -n "$TS2PHC_DST" ]; then
+		start_ts2phc
+		wait_ts2phc_instance_sync ts2phc "$TS2PHC_SENTINEL" \
+			"$TS2PHC_STATUS_FILE" "$TS2PHC_DST"
+	fi
+	[ "$RUNNING" -eq 0 ] && return 0
+
+	[ "$PHC2SYS_AUTO_SRC" = "1" ] && [ -n "$PHC2SYS_SRC" ] || return 0
+	new_src=$(pick_phc2sys_src)
+	[ "$new_src" = "$PHC2SYS_SRC" ] && return 0
+
+	logger -t ptp -p info \
+		"ptp-sequencer: phc2sys source: $PHC2SYS_SRC -> $new_src"
+	[ "$restart" = "1" ] && stop_phc2sys
+	PHC2SYS_SRC="$new_src"
+	[ "$restart" = "1" ] && start_phc2sys
+	return 0
+}
+
+# ---------------------------------------------------------------------------
 # Full resync sequence: wait for ptp4l stable, start ts2phc instances, wait
 # for sync, start phc2sys.  Called at startup and after ptp4l loses/regains
 # sync.
@@ -578,6 +758,9 @@ do_sync_sequence() {
 		wait_ptp4l_sync
 		[ "$RUNNING" -eq 0 ] && return
 	fi
+
+	# Nothing is running here, so pick up the current linked-up set
+	refresh_ts2phc_dsts 0 0
 
 	if [ -n "$TS2PHC_SRC" ] && [ -n "$TS2PHC_DST" ]; then
 		start_ts2phc
@@ -625,6 +808,10 @@ while [ "$RUNNING" -eq 1 ]; do
 		logger -t ptp -p info "ptp-sequencer: re-sync complete, resuming monitor loop"
 		continue
 	fi
+
+	# Follow link up/down of the auto-detected ts2phc destinations
+	refresh_ts2phc_dsts 1 1
+	[ "$RUNNING" -eq 0 ] && break
 
 	# Restart ts2phc if it exited unexpectedly (and ptp4l is still synced)
 	if [ -n "$TS2PHC_SRC" ] && [ -n "$TS2PHC_DST" ] && \
