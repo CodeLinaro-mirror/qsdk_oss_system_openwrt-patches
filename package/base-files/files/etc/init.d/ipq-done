@@ -151,6 +151,23 @@ opensync_func () {
 	uci commit
 }
 
+zram_size() {
+	local mem_profile zram_mb
+
+	mem_profile=$(cat /etc/mem-profile 2>/dev/null)
+
+	case "$mem_profile" in
+		high)     zram_mb=64 ;;
+		balanced) zram_mb=32 ;;
+		*)        zram_mb=16 ;;
+	esac
+
+	[ "$(uci -q get system.@system[0].zram_size_mb)" = "$zram_mb" ] && return 0
+
+	uci set system.@system[0].zram_size_mb="$zram_mb"
+	uci commit system
+}
+
 cleanup_virtual_art() {
 	# ART calibration is complete by now; free the in-memory ART replica.
 	# Only done on the LM256 (optimized) memory profile to save DDR headroom.
@@ -165,6 +182,7 @@ boot() {
 	mount_poncal
 	hostname=$(uci get system.@system[0].hostname)
 	echo "$hostname" > /proc/sys/kernel/hostname
+	zram_size
 	cleanup_virtual_art
 	# Clean up file cache
 	echo 3 > /proc/sys/vm/drop_caches
